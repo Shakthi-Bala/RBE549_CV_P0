@@ -1,195 +1,199 @@
 #!/usr/bin/env python3
-
-"""
-RBE/CS549 Spring 2022: Computer Vision
-Homework 0: Alohomora: Phase 2 Starter Code
-
-Colab file can be found at:
-    https://colab.research.google.com/drive/1FUByhYCYAfpl8J9VxMQ1DcfITpY8qgsF
-
-Author(s): 
-Prof. Nitin J. Sanket (nsanket@wpi.edu), Lening Li (lli4@wpi.edu), Gejji, Vaishnavi Vivek (vgejji@wpi.edu)
-Robotics Engineering Department,
-Worcester Polytechnic Institute
-
-Code adapted from CMSC733 at the University of Maryland, College Park.
-"""
-
-
-# Dependencies:
-# opencv, do (pip install opencv-python)
-# skimage, do (apt install python-skimage)
-
-import cv2
 import os
 import sys
 import glob
-import random
-from skimage import data, exposure, img_as_float
-import matplotlib.pyplot as plt
-import numpy as np
-import time
-from torchvision.transforms import ToTensor
+import json
 import argparse
-import shutil
-import string
-import math as m
-from sklearn.metrics import confusion_matrix
-from tqdm.notebook import tqdm
+import numpy as np
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+
 import torch
-from Network.Network import CIFAR10Model
-from Misc.MiscUtils import *
-from Misc.DataUtils import *
+from torch.utils.data import Dataset, DataLoader
+from torchvision import transforms
+from PIL import Image
+from sklearn.metrics import confusion_matrix
 
+from Network.Network import ResNetCIFAR, ResNeXtCIFAR, DenseNetCIFAR, BaselineCNN
 
-# Don't generate pyc codes
 sys.dont_write_bytecode = True
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
 
 def SetupAll():
-    """
-    Outputs:
-    ImageSize - Size of the Image
-    """   
-    # Image Input Shape
     ImageSize = [32, 32, 3]
-
     return ImageSize
 
-def StandardizeInputs(Img):
-    ##########################################################################
-    # Add any standardization or cropping/resizing if used in Training here!
-    ##########################################################################
-    return Img
-    
-def ReadImages(Img):
-    """
-    Outputs:
-    I1Combined - I1 image after any standardization and/or cropping/resizing to ImageSize
-    I1 - Original I1 image for visualization purposes only
-    """    
-    I1 = Img
-    
-    if(I1 is None):
-        # OpenCV returns empty list if image is not read! 
-        print('ERROR: Image I1 cannot be read')
-        sys.exit()
-        
-    I1S = StandardizeInputs(np.float32(I1))
-
-    I1Combined = np.expand_dims(I1S, axis=0)
-
-    return I1Combined, I1
-                
 
 def Accuracy(Pred, GT):
-    """
-    Inputs: 
-    Pred are the predicted labels
-    GT are the ground truth labels
-    Outputs:
-    Accuracy in percentage
-    """
-    return (np.sum(np.array(Pred)==np.array(GT))*100.0/len(Pred))
+    return (np.sum(np.array(Pred) == np.array(GT)) * 100.0 / len(Pred))
 
-def ReadLabels(LabelsPathTest, LabelsPathPred):
-    if(not (os.path.isfile(LabelsPathTest))):
-        print('ERROR: Test Labels do not exist in '+LabelsPathTest)
-        sys.exit()
-    else:
-        LabelTest = open(LabelsPathTest, 'r')
-        LabelTest = LabelTest.read()
-        LabelTest = map(float, LabelTest.split())
-
-    if(not (os.path.isfile(LabelsPathPred))):
-        print('ERROR: Pred Labels do not exist in '+LabelsPathPred)
-        sys.exit()
-    else:
-        LabelPred = open(LabelsPathPred, 'r')
-        LabelPred = LabelPred.read()
-        LabelPred = map(float, LabelPred.split())
-        
-    return LabelTest, LabelPred
 
 def ConfusionMatrix(LabelsTrue, LabelsPred):
-    """
-    LabelsTrue - True labels
-    LabelsPred - Predicted labels
-    """
-
-    # Get the confusion matrix using sklearn.
     LabelsTrue, LabelsPred = list(LabelsTrue), list(LabelsPred)
-    cm = confusion_matrix(y_true=LabelsTrue,  # True class for test-set.
-                          y_pred=LabelsPred)  # Predicted class.
+    cm = confusion_matrix(y_true=LabelsTrue, y_pred=LabelsPred)
 
-    # Print the confusion matrix as text.
     for i in range(10):
-        print(str(cm[i, :]) + ' ({0})'.format(i))
-
-    # Print the class-numbers for easy reference.
+        print(str(cm[i, :]) + f" ({i})")
     class_numbers = [" ({0})".format(i) for i in range(10)]
     print("".join(class_numbers))
+    print('Accuracy: ' + str(Accuracy(LabelsPred, LabelsTrue)) + '%')
+    return cm
 
-    print('Accuracy: '+ str(Accuracy(LabelsPred, LabelsTrue)), '%')
+
+class CIFAR10FromPNG(Dataset):
+    def __init__(self, img_paths, labels, transform=None):
+        assert len(img_paths) == len(labels), f"{len(img_paths)} images vs {len(labels)} labels"
+        self.img_paths = img_paths
+        self.labels = labels
+        self.transform = transform
+
+    def __len__(self):
+        return len(self.img_paths)
+
+    def __getitem__(self, idx):
+        img = Image.open(self.img_paths[idx]).convert("RGB")
+        if self.transform:
+            img = self.transform(img)
+        return img, int(self.labels[idx])
 
 
-def TestOperation(ImageSize, ModelPath, TestSet, LabelsPathPred):
-    """
-    Inputs: 
-    ImageSize is the size of the image
-    ModelPath - Path to load trained model from
-    TestSet - The test dataset
-    LabelsPathPred - Path to save predictions
-    Outputs:
-    Predictions written to /content/data/TxtFiles/PredOut.txt
-    """
-    # Predict output with forward pass, MiniBatchSize for Test is 1
-    model = CIFAR10Model(InputSize=3*32*32,OutputSize=10) 
-    
-    CheckPoint = torch.load(ModelPath)
-    model.load_state_dict(CheckPoint['model_state_dict'])
-    print('Number of parameters in this model are %d ' % len(model.state_dict().items()))
-    
-    OutSaveT = open(LabelsPathPred, 'w')
+def numeric_key(path: str) -> int:
+    return int(os.path.splitext(os.path.basename(path))[0])
 
-    for count in tqdm(range(len(TestSet))): 
-        Img, Label = TestSet[count]
-        Img, ImgOrg = ReadImages(Img)
-        PredT = torch.argmax(model(Img)).item()
 
-        OutSaveT.write(str(PredT)+'\n')
-    OutSaveT.close()
+def load_labels(path: str) -> np.ndarray:
+    ext = os.path.splitext(path)[1].lower()
 
-       
+    if ext == ".npy":
+        return np.load(path).astype(int)
+
+    if ext == ".json":
+        with open(path, "r") as f:
+            return np.array(json.load(f), dtype=int)
+
+    if ext == ".txt":
+        labels = []
+        with open(path, "r") as f:
+            for line in f:
+                line = line.strip()
+                if line:
+                    labels.append(int(line))
+        return np.array(labels, dtype=int)
+
+    if ext == ".csv":
+        import csv
+        labels = []
+        with open(path, "r") as f:
+            reader = csv.reader(f)
+            rows = list(reader)
+        start = 0
+        try:
+            int(rows[0][-1])
+        except:
+            start = 1
+        for r in rows[start:]:
+            labels.append(int(r[-1]))
+        return np.array(labels, dtype=int)
+
+    raise ValueError(f"Unsupported label file type: {path}")
+
+
+def build_model(model_type: str, num_classes: int = 10):
+    model_type = model_type.lower()
+    if model_type == "baseline":
+        return BaselineCNN(num_classes=num_classes)
+    if model_type == "resnet20":
+        return ResNetCIFAR(layers=(3, 3, 3), num_classes=num_classes)
+    if model_type == "resnet56":
+        return ResNetCIFAR(layers=(9, 9, 9), num_classes=num_classes)
+    if model_type == "resnext29":
+        return ResNeXtCIFAR(layers=(3, 3, 3), num_classes=num_classes, cardinality=8, base_width=4)
+    if model_type == "densenetbc100":
+        return DenseNetCIFAR(num_classes=num_classes)
+    if model_type == "densenet40":
+        return DenseNetCIFAR(depth=40, growth_rate=12, init_channels=24, num_classes=num_classes)
+
+    raise ValueError("Unknown --ModelType. Use: baseline, resnet20, resnet56, resnext29, densenetbc100, densenet40")
+
+
+def save_confusion_matrix(cm, out_path, title):
+    plt.figure(figsize=(6, 6))
+    plt.imshow(cm)
+    plt.title(title)
+    plt.xlabel("Predicted")
+    plt.ylabel("True")
+    plt.colorbar()
+    plt.tight_layout()
+    plt.savefig(out_path, dpi=200)
+    plt.close()
+
+
+def TestOperation(ImageSize, ModelPath, TestSet, LabelsPathPred, ModelType):
+    model = build_model(ModelType, num_classes=10).to(device)
+    ckpt = torch.load(ModelPath, map_location=device)
+    model.load_state_dict(ckpt["model_state_dict"])
+    model.eval()
+
+    loader = DataLoader(TestSet, batch_size=64, shuffle=False, num_workers=2, pin_memory=True)
+
+    preds_all = []
+    with torch.no_grad():
+        for images, _labels in loader:
+            images = images.to(device)
+            out = model(images)
+            preds = out.argmax(dim=1).cpu().numpy()
+            preds_all.append(preds)
+
+    preds_all = np.concatenate(preds_all)
+
+    with open(LabelsPathPred, "w") as f:
+        for p in preds_all:
+            f.write(str(int(p)) + "\n")
+
+    print("Saved predictions to:", LabelsPathPred)
+    return preds_all
+
+
 def main():
-    """
-    Inputs: 
-    None
-    Outputs:
-    Prints out the confusion matrix with accuracy
-    """
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--ModelPath', required=True, help='Path to checkpoint e.g. ../Checkpoints_X/49model.ckpt')
+    parser.add_argument('--ModelType', required=True, help='baseline | resnet20 | resnet56 | resnext29 | densenetbc100 | densenet40')
 
-    # Parse Command Line arguments
-    Parser = argparse.ArgumentParser()
-    Parser.add_argument('--ModelPath', dest='ModelPath', default='/home/aa/144model.ckpt', help='Path to load latest model from, Default:ModelPath')
-    Parser.add_argument('--LabelsPath', dest='LabelsPath', default='./TxtFiles/LabelsTest.txt', help='Path of labels file, Default:./TxtFiles/LabelsTest.txt')
-    Args = Parser.parse_args()
-    ModelPath = Args.ModelPath
-    LabelsPath = Args.LabelsPath
-    TestSet = CIFAR10(root='data/', train=False)
+    parser.add_argument('--TestDir', required=True, help='Path to CIFAR10/Test folder containing PNGs')
+    parser.add_argument('--TestLabelsPath', required=True, help='Path to LabelsTest.txt (or csv/npy/json)')
+    parser.add_argument('--OutDir', default='./TestOutputs', help='Where to save pred file + confusion matrix')
+
+    args = parser.parse_args()
+    os.makedirs(args.OutDir, exist_ok=True)
+
+    _ = SetupAll()
+
+    transform_test = transforms.Compose([
+        transforms.ToTensor(),
+        transforms.Normalize((0.5,0.5,0.5), (0.5,0.5,0.5)),
+    ])
+
+    TestLabels = load_labels(args.TestLabelsPath)
+    test_img_paths = sorted(glob.glob(os.path.join(args.TestDir, "*.png")), key=numeric_key)
+
+    TestSet = CIFAR10FromPNG(test_img_paths, TestLabels, transform=transform_test)
+
+    pred_path = os.path.join(args.OutDir, "PredOut.txt")
+
+    preds = TestOperation(
+        ImageSize=[32,32,3],
+        ModelPath=args.ModelPath,
+        TestSet=TestSet,
+        LabelsPathPred=pred_path,
+        ModelType=args.ModelType
+    )
+
+    cm = ConfusionMatrix(TestLabels, preds)
+    save_confusion_matrix(cm, os.path.join(args.OutDir, "cm_test.png"), "Confusion Matrix (Test)")
+    print("Saved confusion matrix image to:", os.path.join(args.OutDir, "cm_test.png"))
 
 
-    # Setup all needed parameters including file reading
-    ImageSize = SetupAll(BasePath)
-
-    # Define PlaceHolder variables for Predicted output
-    LabelsPathPred = './TxtFiles/PredOut.txt' # Path to save predicted labels
-
-    TestOperation(ImageSize, ModelPath, TestSet, LabelsPathPred)
-
-    # Plot Confusion Matrix
-    LabelsTrue, LabelsPred = ReadLabels(LabelsPath, LabelsPathPred)
-    ConfusionMatrix(LabelsTrue, LabelsPred)
-     
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()
- 
